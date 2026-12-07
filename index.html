@@ -9,6 +9,7 @@
 <link href="https://fonts.googleapis.com/css2?family=Fredoka:wght@400;500;600;700&family=Yeseva+One&display=swap" rel="stylesheet">
 <script src="https://cdnjs.cloudflare.com/ajax/libs/qrcodejs/1.0.0/qrcode.min.js"></script>
 <script src="https://cdn.jsdelivr.net/npm/peerjs@1.5.4/dist/peerjs.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/mqtt@4.3.7/dist/mqtt.min.js"></script>
 <style>
 :root{
   color-scheme: light;
@@ -353,6 +354,13 @@ button:focus-visible, input:focus-visible{ outline:3px solid var(--gold); outlin
 const SHARE_URL = location.origin + location.pathname; // this page, used for the join QR code
 const PEER_PREFIX = 'hippo-paradise-party-';            // keeps room codes from clashing with other PeerJS apps
 const PEER_OPTS = { debug: 0 };
+// Backup route: if a direct link can't be made (some routers, work laptops), the phone
+// talks to the big screen through a public relay over a normal secure web connection.
+const RELAYS = ['wss://broker.emqx.io:8084/mqtt', 'wss://broker.hivemq.com:8884/mqtt'];
+const TOPIC = code => 'hippo-paradise-party/v1/' + code.toLowerCase();
+const DIRECT_WAIT = 5000; // ms to try the direct link before switching to the relay
+const relayParse = payload => { try{ return JSON.parse(new TextDecoder().decode(payload)); }catch(e){ return null; } };
+const relayId = () => 'hpp-' + Math.random().toString(36).slice(2,12);
 
 const HIPPOS = [
   { name:'Sir Shades', tag:'Too cool for the pool.', body:'#8E7CC3', light:'#BBAEE6', dark:'#43376F', accent:'#FF7EB3',
@@ -698,9 +706,10 @@ function startHost(solo){
   goLobby();
   document.addEventListener('keydown', hostKeys);
   requestAnimationFrame(tick);
-  setInterval(flushPresence, 110);
+  setInterval(flushPresence, 200);
+  setInterval(relaySweep, 2000);
 
-  connectHost();
+  connectHost(); connectRelays();
   if(solo) S.kb = addPlayer({ id:'kb-local', name:'You', kb:true });
 }
 
@@ -721,12 +730,50 @@ function connectHost(){
   peer.on('error', err=>{
     if(S.peer !== peer) return;
     if(err.type === 'unavailable-id'){ // code already taken: pick another
-      peer.destroy(); S.code = makeCode(); renderJoin(); connectHost(); return;
+      peer.destroy(); const old = S.code; S.code = makeCode(); relayResubscribe(old); renderJoin(); connectHost(); return;
     }
     if(['network','server-error','socket-error','socket-closed','browser-incompatible','ssl-unavailable'].includes(err.type)){
       S.net = 'off'; lobbyStatus();
     }
   });
+}
+/* backup relay (host side): each relayed phone gets a small conn-like object */
+function connectRelays(){
+  if(!window.mqtt){ return; }
+  S.relays = []; S.rconns = new Map(); S.relayOk = false;
+  RELAYS.forEach(url=>{
+    let c; try{ c = mqtt.connect(url, { clientId:relayId(), clean:true, reconnectPeriod:4000, connectTimeout:9000, keepalive:30 }); }catch(e){ return; }
+    S.relays.push(c);
+    c.on('connect', ()=>{ c.subscribe(TOPIC(S.code) + '/up'); S.relayOk = true; lobbyStatus(); });
+    c.on('message', (topic, payload)=>{ if(topic === TOPIC(S.code) + '/up'){ const m = relayParse(payload); if(m) onRelayMsg(c, m); } });
+    c.on('error', ()=>{});
+  });
+}
+function relayResubscribe(old){
+  (S.relays||[]).forEach(c=>{ try{ c.unsubscribe(TOPIC(old) + '/up'); c.subscribe(TOPIC(S.code) + '/up'); }catch(e){} });
+}
+function onRelayMsg(client, m){
+  if(!m || typeof m !== 'object') return;
+  const cid = String(m.cid || '').replace(/[^a-z0-9]/gi,'').slice(0,32); if(!cid) return;
+  let rc = S.rconns.get(cid);
+  if(!rc || rc.client !== client){
+    if(rc){ rc.open = false; S.conns.delete(rc); }
+    const topic = TOPIC(S.code) + '/down/' + cid;
+    rc = { open:true, relay:true, client, cid, last:now(),
+      send(msg){ try{ client.publish(topic, JSON.stringify(msg)); }catch(e){} }, close(){ this.open = false; } };
+    S.rconns.set(cid, rc); S.conns.add(rc);
+    if(m.t !== 'hello') onPadMsg(rc, { t:'hello', n:m.n, id:cid }); // phone came back after a pause
+  }
+  rc.last = now();
+  if(m.t === 'ping') return;
+  onPadMsg(rc, m);
+}
+function relaySweep(){
+  if(!S.rconns) return;
+  const t = now();
+  for(const [cid, rc] of S.rconns){
+    if(t - rc.last > 10000){ rc.open = false; S.rconns.delete(cid); padClosed(rc); }
+  }
 }
 function hostPresence(){
   return { t:'s', c:S.code, ph:S.phase, g:S.gi, vip:S.vip,
@@ -878,10 +925,11 @@ function renderJoin(){
 }
 function lobbyStatus(){
   const el = $('#lobbyStatus'); if(!el) return;
+  if(S.relayOk && S.net !== 'open'){ el.textContent = 'Lobby is open. Phones that join show up on a sun lounger.'; return; }
   el.textContent = {
     open: 'Lobby is open. Phones that join show up on a sun lounger.',
     connecting: 'Opening the lobby for phones…',
-    off: 'Phones can’t connect right now (no internet, or the network blocks it). You can still play with the keyboard and CPU hippos.',
+    off: S.relays && S.relays.length ? 'Opening the lobby for phones…' : 'Phones can’t connect right now (no internet, or the network blocks it). You can still play with the keyboard and CPU hippos.',
     idle: 'Opening the lobby…'
   }[S.net] || '';
 }
@@ -1445,34 +1493,94 @@ function joinError(msg){
   } else { phoneNote(msg); showRejoin(true); }
 }
 function phoneJoin(code, name){
-  if(!window.Peer){ joinError('Couldn’t load the connection. Check your internet and reload the page.'); return; }
   P.code = code; P.name = name; P.cid = clientId();
-  if(P.peer){ try{ P.peer.destroy(); }catch(e){} }
-  const peer = new Peer(PEER_OPTS); P.peer = peer;
-  let opened = false;
-  const giveUp = setTimeout(()=>{ if(!opened && P.peer===peer) joinError('Couldn’t reach the big screen. Check the code and that both devices are online, then try again.'); }, 12000);
-  peer.on('open', ()=>{
-    const conn = peer.connect(PEER_PREFIX + code.toLowerCase(), { reliable:true });
-    P.conn = conn;
-    conn.on('open', ()=>{
-      opened = true; clearTimeout(giveUp);
-      conn.send({ t:'hello', n:name, id:P.cid });
-      if(!P.built) buildPad();
-      showRejoin(false); renderPhone();
-      try{ navigator.wakeLock && navigator.wakeLock.request('screen').catch(()=>{}); }catch(e){}
+  P.mode = null; P.noGame = false;
+  if(P.peer){ try{ P.peer.destroy(); }catch(e){} P.peer = null; }
+  if(P.relay){ try{ P.relay.end(true); }catch(e){} P.relay = null; }
+  clearInterval(P.ping); clearTimeout(P.fallback);
+  const attempt = P.attempt = (P.attempt||0) + 1;
+  const live = () => P.attempt === attempt;
+
+  // 1) try the direct link
+  if(window.Peer){
+    let peer; try{ peer = new Peer(PEER_OPTS); }catch(e){ peer = null; }
+    if(peer){
+      P.peer = peer;
+      peer.on('open', ()=>{
+        if(!live() || P.mode) return;
+        const conn = peer.connect(PEER_PREFIX + code.toLowerCase(), { reliable:true });
+        conn.on('open', ()=>{
+          if(!live() || P.mode){ try{ conn.close(); }catch(e){} return; }
+          P.mode = 'direct'; P.conn = conn; clearTimeout(P.fallback);
+          conn.send({ t:'hello', n:name, id:P.cid });
+          connected();
+        });
+        conn.on('data', m=>{ if(m && m.t==='s' && P.mode==='direct'){ P.state = m; renderPhone(); } });
+        conn.on('close', ()=>{ if(P.conn===conn && P.mode==='direct'){ phoneNote('Lost the connection to the big screen.'); showRejoin(true); } });
+      });
+      peer.on('error', e=>{
+        if(!live() || P.mode) return;
+        if(e.type === 'peer-unavailable') P.noGame = true;
+        startRelay(); // don't wait: go straight to the backup route
+      });
+    }
+  }
+  // 2) if the direct link isn't up soon, use the backup relay
+  P.fallback = setTimeout(()=>{ if(live() && !P.mode) startRelay(); }, window.Peer ? DIRECT_WAIT : 0);
+
+  function startRelay(){
+    if(P.relayStarted === attempt) return; P.relayStarted = attempt;
+    clearTimeout(P.fallback);
+    if(!window.mqtt){ fail(); return; }
+    tryRelay(0);
+  }
+  function tryRelay(i){
+    if(!live() || P.mode) return;
+    if(i >= RELAYS.length){ fail(); return; }
+    let c; try{ c = mqtt.connect(RELAYS[i], { clientId:relayId(), clean:true, reconnectPeriod:3000, connectTimeout:8000, keepalive:30 }); }catch(e){ tryRelay(i+1); return; }
+    const down = TOPIC(code) + '/down/' + P.cid, up = TOPIC(code) + '/up';
+    let hello = null;
+    const giveUp = setTimeout(()=>{ if(P.mode !== 'relay'){ clearInterval(hello); try{ c.end(true); }catch(e){} tryRelay(i+1); } }, 8000);
+    c.on('connect', ()=>{
+      c.subscribe(down);
+      const sayHello = () => { try{ c.publish(up, JSON.stringify({ t:'hello', n:name, id:P.cid, cid:P.cid })); }catch(e){} };
+      sayHello(); clearInterval(hello); hello = setInterval(sayHello, 1500);
     });
-    conn.on('data', m=>{ if(m && m.t==='s'){ P.state = m; renderPhone(); } });
-    conn.on('close', ()=>{ if(P.conn===conn){ phoneNote('Lost the connection to the big screen.'); showRejoin(true); } });
-  });
-  peer.on('error', e=>{
-    if(P.peer !== peer) return;
-    clearTimeout(giveUp);
-    if(e.type === 'peer-unavailable') joinError(`No game found with code ${code}. Check the code on the big screen.`);
-    else joinError('Connection problem. Check your internet and try again.');
-  });
+    c.on('message', (topic, payload)=>{
+      if(topic !== down) return;
+      const m = relayParse(payload); if(!m || m.t !== 's') return;
+      if(!live()){ try{ c.end(true); }catch(e){} return; }
+      if(P.mode !== 'relay'){
+        if(P.mode === 'direct'){ try{ c.end(true); }catch(e){} return; }
+        P.mode = 'relay'; P.relay = c; P.relayUp = up; clearTimeout(giveUp); clearInterval(hello);
+        if(P.peer){ try{ P.peer.destroy(); }catch(e){} P.peer = null; }
+        P.ping = setInterval(()=>send({ t:'ping' }), 3000);
+        connected();
+      }
+      P.state = m; renderPhone();
+    });
+    c.on('offline', ()=>{ if(P.relay === c){ phoneNote('Reconnecting to the big screen…'); } });
+    c.on('error', ()=>{});
+  }
+  function connected(){
+    if(!P.built) buildPad();
+    showRejoin(false); renderPhone();
+    try{ navigator.wakeLock && navigator.wakeLock.request('screen').catch(()=>{}); }catch(e){}
+  }
+  function fail(){
+    if(!live() || P.mode) return;
+    joinError(P.noGame
+      ? `No game found with code ${code}. Check the code on the big screen.`
+      : 'Couldn’t reach the big screen. Check the code, make sure the big screen is still on the lobby page, then try again.');
+  }
 }
 function showRejoin(on){ const b = $('#rejoinBtn'); if(b) b.classList.toggle('hidden', !on); }
-function send(msg){ try{ if(P.conn && P.conn.open) P.conn.send(msg); }catch(e){} }
+function send(msg){
+  try{
+    if(P.mode === 'direct' && P.conn && P.conn.open) P.conn.send(msg);
+    else if(P.mode === 'relay' && P.relay) P.relay.publish(P.relayUp, JSON.stringify(Object.assign({ cid:P.cid, n:P.name }, msg)));
+  }catch(e){}
+}
 
 function buildPad(){
   const ph = $('#phone');
